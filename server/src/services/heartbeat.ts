@@ -8644,15 +8644,52 @@ export function heartbeatService(db: Db, options: HeartbeatServiceOptions = {}) 
               activeExecutionRun.contextSnapshot,
               enrichedContextSnapshot,
             );
+            // When the existing execution run is in scheduled_retry, the post-coalesce
+            // call to startNextQueuedRunForAgent only picks runs in "queued" status, so
+            // a wake (especially a board wake comment) would otherwise sit until the
+            // periodic recovery tick promoted the retry. Promote the run synchronously
+            // here so the wake is handled without a 30s+ delay.
+            const shouldPromoteScheduledRetry =
+              activeExecutionRun.status === "scheduled_retry";
             const mergedRun = await tx
               .update(heartbeatRuns)
               .set({
                 contextSnapshot: mergedContextSnapshot,
+                ...(shouldPromoteScheduledRetry ? { status: "queued" as const } : {}),
                 updatedAt: new Date(),
               })
               .where(eq(heartbeatRuns.id, activeExecutionRun.id))
               .returning()
               .then((rows) => rows[0] ?? activeExecutionRun);
+
+            if (shouldPromoteScheduledRetry) {
+              await appendRunEvent(mergedRun, await nextRunEventSeq(mergedRun.id), {
+                eventType: "lifecycle",
+                stream: "system",
+                level: "info",
+                message:
+                  "Scheduled retry promoted to queued by wake-on-comment coalesce",
+                payload: {
+                  scheduledRetryAttempt: mergedRun.scheduledRetryAttempt,
+                  scheduledRetryAt: mergedRun.scheduledRetryAt
+                    ? new Date(mergedRun.scheduledRetryAt).toISOString()
+                    : null,
+                  scheduledRetryReason: mergedRun.scheduledRetryReason,
+                  wakeCommentId: wakeCommentId ?? null,
+                },
+              });
+              publishLiveEvent({
+                companyId: mergedRun.companyId,
+                type: "heartbeat.run.queued",
+                payload: {
+                  runId: mergedRun.id,
+                  agentId: mergedRun.agentId,
+                  invocationSource: mergedRun.invocationSource,
+                  triggerDetail: mergedRun.triggerDetail,
+                  wakeupRequestId: mergedRun.wakeupRequestId,
+                },
+              });
+            }
 
             await tx.insert(agentWakeupRequests).values({
               companyId: agent.companyId,
